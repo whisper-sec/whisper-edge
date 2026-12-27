@@ -11,6 +11,7 @@
 // returned to the caller, logged, or persisted - it lives only inside this module's closures.
 
 import { control } from "./control.js";
+import { noMoreThan, onlyRequestOptions, optionalAgent, requestOptionsOf } from "./given.js";
 import { WhisperError } from "./http.js";
 import { DEFAULT_FORWARD_URL, forwardFetch } from "./forward.js";
 import type { RequestOptions } from "./types.js";
@@ -44,6 +45,11 @@ export interface EgressOptions extends RequestOptions {
  /** fetch-forward delay between retries, ms (kept short and capped). Default 1500. */
  retryDelayMs?: number;
 }
+
+/** The options of {@link agentEgress} itself. As a record, so that a new one does not compile until it is named here. */
+const EGRESS_OPTIONS = Object.keys({
+  tier: 0, transport: 0, forwardUrl: 0, retries: 0, retryDelayMs: 0,
+} satisfies Record<Exclude<keyof EgressOptions, keyof RequestOptions>, 0>);
 
 /** SAFE, secret-free metadata about an established egress transport (no bearer, ever). */
 export interface EgressTransport {
@@ -164,10 +170,12 @@ function tunnelFetch(
  * @param opts `{ tier, timeoutMs, endpoints, fetch }` - all optional (zero-config by default).
  */
 export async function agentEgress(apiKey: string, selector?: string, opts: EgressOptions = {}): Promise<AgentEgress> {
- const c = control(apiKey, opts);
+ noMoreThan("agentEgress", arguments, 3);
+ onlyRequestOptions("agentEgress", opts, EGRESS_OPTIONS);
+ const agent = optionalAgent("agentEgress", selector);
  const args: Record<string, unknown> = { tier: opts.tier ?? "socks5" };
- if (selector && selector.trim()) args.agent = selector.trim();
- const res = await c.agents("connect", args, opts);
+ if (agent !== undefined) args.agent = agent;
+ const res = await control(apiKey, requestOptionsOf(opts)).agents("connect", args);
  const rec = res.records[0] ?? {};
 
  const httpProxy = typeof rec.http_proxy === "string" ? rec.http_proxy : "";

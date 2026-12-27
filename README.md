@@ -154,7 +154,9 @@ const created = await c.register({ name: "scout", email: "ops@acme.co" });
 // created.records[0].address → your new routable /128 ·.api_key → the new agent's key (shown once)
 
 await c.list(); // your agents (confined to your tenant)
-await c.policy({ block: ["ads.example"], default: "allow" }); // per-tenant DNS policy
+await c.policy({ block: ["ads.example"], default: "allow" }); // your whole account
+const agent = String(created.records[0].address);
+await c.policy({ agent, block: ["ads.example"], default: "allow" }); // one agent: its own policy, in place of the account's
 await c.logs({ kind: "dns", from: "-1h", limit: 200 }); // recent activity
 await c.revoke("scout"); // withdraw the /128, PTR, tokens, and key
 ```
@@ -277,6 +279,8 @@ Control: `control(apiKey)` → `register` · `identity` · `list` · `agent` · 
 Graph, keyed: `graph(apiKey)` (or `control(apiKey).graph`) → unlimited reads · `query(cypher)` raw Cypher · 15 flows (`attackSurface` · `attackPath` · `typosquat` · `blastRadius` · ...) · `runFlow(slug, inputs, params)` · `submit`
 Egress: `agentEgress(apiKey, selector?, opts?)` → `{ fetch, transport, connect, close }` · `detectRuntime()`
 Low-level: `buildAgentsQuery` · `escapeCypherString` · `decodeEnvelope` · `WhisperError` · `NotFoundError`
+
+The control calls that change something (`register` · `identity` · `policy` · `connect` · `revoke` · `agents`) and `agentEgress` refuse a field they do not know, and nothing is sent. In `policy`, an empty list counts as not given: the stored list stays.
 
 Full types ship with the package (`whisper-edge` is written in TypeScript).
 
