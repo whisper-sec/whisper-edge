@@ -8,6 +8,7 @@
 import { buildAgentsQuery } from "./cypher.js";
 import { decodeEnvelope } from "./envelope.js";
 import { WhisperGraph } from "./graph.js";
+import { check, noMoreThan, optionalAgent, plainArgs, refuse, requestOptionsOf, secondOf } from "./given.js";
 import { NotFoundError, WhisperError, doFetch, isNotFound, parseJson, readCappedText } from "./http.js";
 import { endpointsFor } from "./keyless.js";
 import type { ControlResult, RequestOptions } from "./types.js";
@@ -33,10 +34,14 @@ export interface IdentityArgs {
 }
 
 export interface PolicyArgs {
-  /** Names to block (default action stays as configured). */
-  block?: string[];
-  /** Names to allow. */
-  allow?: string[];
+  /** One agent, by id or /128. Leave `agent` and `address` out to mean your whole account. */
+  agent?: string;
+  /** The same by /128. Give one of the two, not both. */
+  address?: string;
+  /** Names to block: a list, or one name (default action stays as configured). An empty list counts as not given. */
+  block?: string[] | string;
+  /** Names to allow: a list, or one name. An empty list counts as not given. */
+  allow?: string[] | string;
   /** Default action: "allow" | "deny". */
   default?: "allow" | "deny";
 }
@@ -53,6 +58,35 @@ export interface LogsArgs {
   /** Max rows (default 1000, cap 10k). */
   limit?: number;
 }
+
+/**
+ * Which policy a call means: one agent's, or the account's when no agent is named. A selector has to
+ * hold a name; leave it out to mean the account.
+ */
+function policySelector(args: PolicyArgs): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const k of ["agent", "address"] as const) {
+    if (!(k in args)) continue;
+    const v: unknown = args[k];
+    if (typeof v !== "string" || v.trim() === "") {
+      throw refuse(`policy was given an empty "${k}", so nothing was sent. Name the agent, or leave "${k}" out to mean the whole account.`);
+    }
+    out[k] = v.trim();
+  }
+  if (Object.keys(out).length > 1) throw refuse('policy takes "agent" or "address", not both, so nothing was sent.');
+  return out;
+}
+
+/** A list of names for the policy: an array, or one name. An empty list counts as not given. */
+function policyNames(args: PolicyArgs, field: "allow" | "block"): Record<string, unknown> {
+  const v: unknown = args[field];
+  if (v === undefined || v === null) return {};
+  if (!Array.isArray(v) && typeof v !== "string") throw refuse(`policy takes a list of names as "${field}", so nothing was sent.`);
+  return v.length > 0 ? { [field]: v } : {};
+}
+
+/** The ops that only read: {@link WhisperControl.agents} sends them as they are given. */
+const READS = ["list", "logs", "agent", "history"];
 
 /**
  * The Whisper control plane, authenticated with an owner API key. Every method runs one
@@ -85,7 +119,9 @@ export class WhisperControl {
   }
 
   private merge(extra?: RequestOptions): RequestOptions {
-    return { ...this.opts, ...extra, endpoints: { ...this.opts.endpoints, ...extra?.endpoints } };
+    const mine = requestOptionsOf(this.opts);
+    const own = requestOptionsOf(extra);
+    return { ...mine, ...own, endpoints: { ...plainArgs("endpoints", mine.endpoints, false), ...plainArgs("endpoints", own.endpoints, false) } };
   }
 
   /** Run an arbitrary control-plane Cypher query and return the normalised result. */
@@ -119,9 +155,18 @@ export class WhisperControl {
     return env.result ?? { columns: [], rows: [], records: [], raw: body, status: env.status };
   }
 
-  /** Run `CALL whisper.agents({op, args})` and return the normalised result. */
-  agents(op: string, args?: Record<string, unknown>, reqOpts?: RequestOptions): Promise<ControlResult> {
-    return this.query(buildAgentsQuery(op, args), reqOpts);
+  /**
+   * Run `CALL whisper.agents({op, args})` and return the normalised result. The arguments go out as
+   * they are given. For an op that changes something, `agent` and `address` have to hold a value when
+   * they are there, and a request option it does not know rejects: nothing is sent.
+   */
+  async agents(op: string, args?: Record<string, unknown>, reqOpts?: RequestOptions): Promise<ControlResult> {
+    const writes = !READS.includes(op);
+    if (writes) {
+      noMoreThan(op, arguments, 3);
+      check(op, undefined, [], reqOpts, this.opts);
+    }
+    return this.query(buildAgentsQuery(op, plainArgs(op, args, writes)), reqOpts);
   }
 
   /**
@@ -129,21 +174,33 @@ export class WhisperControl {
    * The new key appears in the returned record as `api_key` and is shown ONCE - capture it.
    */
   register(args: RegisterArgs, reqOpts?: RequestOptions): Promise<ControlResult> {
+    const o = secondOf("register", reqOpts, arguments);
+    check("register", args, ["name", "email"], o, this.opts);
     const name = (args.name ?? "").trim();
     if (name === "") throw new WhisperError("register needs a name", { status: 400 });
     const a: Record<string, unknown> = { label: name };
     if (args.email?.trim()) a.contact_email = args.email.trim();
-    return this.agents("register", a, reqOpts);
+    return this.agents("register", a, o);
   }
 
   /** Create (or, with `release`, tear down) the caller's own /128 identity (op:identity). */
-  identity(args: IdentityArgs = {}, reqOpts?: RequestOptions): Promise<ControlResult> {
+  async identity(args: IdentityArgs = {}, reqOpts?: RequestOptions): Promise<ControlResult> {
+    const o = secondOf("identity", reqOpts, arguments);
+    check("identity", args, ["name", "email", "release", "address"], o, this.opts);
+    const release: unknown = args.release;
+    if (release !== undefined && release !== null && typeof release !== "boolean") {
+      throw refuse('identity takes true or false as "release", so nothing was sent.');
+    }
+    for (const k of ["name", "address"] as const) {
+      if (args[k] !== undefined && args[k] !== null && !args[k]?.trim()) throw refuse(`identity was given an empty "${k}", so nothing was sent.`);
+    }
+    if (args.release && !args.address) throw refuse("identity needs the address to release, so nothing was sent.");
     const a: Record<string, unknown> = {};
     if (args.name?.trim()) a.label = args.name.trim();
     if (args.email?.trim()) a.contact_email = args.email.trim();
     if (args.release) a.release = true;
     if (args.address?.trim()) a.address = args.address.trim();
-    return this.agents("identity", a, reqOpts);
+    return this.agents("identity", a, o);
   }
 
   /** List your agents (kind: "agents" | "records" | "identities"; default "agents"). */
@@ -159,13 +216,26 @@ export class WhisperControl {
     return this.agents("agent", a, reqOpts);
   }
 
-  /** Read (no args) or set the caller's per-tenant DNS resolver policy (op:policy). */
-  policy(args: PolicyArgs = {}, reqOpts?: RequestOptions): Promise<ControlResult> {
-    const a: Record<string, unknown> = {};
-    if (args.block?.length) a.block = args.block;
-    if (args.allow?.length) a.allow = args.allow;
-    if (args.default) a.default = args.default;
-    return this.agents("policy", a, reqOpts);
+  /**
+   * Read (no policy fields) or set a DNS resolver policy (op:policy): one agent's with `agent` (an id
+   * or a /128) or `address`, your whole account's without them.
+   *
+   * An agent's own policy takes the place of the account's for that agent. It starts empty: name in it
+   * all that shall hold there.
+   *
+   * Like every call here that writes, it rejects with a {@link WhisperError} on a field it does not
+   * know, and nothing is sent.
+   */
+  async policy(args: PolicyArgs = {}, reqOpts?: RequestOptions): Promise<ControlResult> {
+    const o = secondOf("policy", reqOpts, arguments);
+    check("policy", args, ["agent", "address", "block", "allow", "default"], o, this.opts);
+    const a: Record<string, unknown> = { ...policySelector(args), ...policyNames(args, "block"), ...policyNames(args, "allow") };
+    const action: unknown = args.default;
+    if (action !== undefined && action !== null && typeof action !== "string") {
+      throw refuse('policy takes "allow" or "deny" as "default", so nothing was sent.');
+    }
+    if (action) a.default = action;
+    return this.agents("policy", a, o);
   }
 
   /** Query recent DNS / connection / allocation activity from warm storage (op:logs). */
@@ -180,10 +250,12 @@ export class WhisperControl {
   }
 
   /** Fetch egress-connection info for an agent (op:connect). `selector` is optional. */
-  connect(selector?: string, reqOpts?: RequestOptions): Promise<ControlResult> {
-    const a: Record<string, unknown> = {};
-    if (selector?.trim()) a.agent = selector.trim();
-    return this.agents("connect", a, reqOpts);
+  async connect(selector?: string, reqOpts?: RequestOptions): Promise<ControlResult> {
+    const o = secondOf("connect", reqOpts, arguments);
+    check("connect", undefined, [], o, this.opts);
+    const agent = optionalAgent("connect", selector);
+    const a: Record<string, unknown> = agent === undefined ? {} : { agent };
+    return this.agents("connect", a, o);
   }
 
   /**
@@ -198,7 +270,9 @@ export class WhisperControl {
   async revoke(agent: string, reqOpts?: RequestOptions): Promise<ControlResult> {
     const s = (agent ?? "").trim();
     if (s === "") throw new WhisperError("revoke needs an <agent>", { status: 400 });
-    const res = await this.agents("revoke", { agent: s }, reqOpts);
+    const o = secondOf("revoke", reqOpts, arguments);
+    check("revoke", undefined, [], o, this.opts);
+    const res = await this.agents("revoke", { agent: s }, o);
     const rec = res.records[0];
     const row = rec && typeof rec.item === "object" && rec.item !== null ? (rec.item as Record<string, unknown>) : rec;
     if (row && revokeRowNotFound(row)) {
